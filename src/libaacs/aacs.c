@@ -90,6 +90,8 @@ struct aacs {
     unsigned   current_tkf;
     uint8_t    pack_cpi[16];
     uint8_t    pack_cpi_valid;
+    uint8_t    hddvd_vuk[16];   /* verified volume unique key */
+    uint8_t    hddvd_vuk_valid;
 
     /* CPS unit of currently selected title */
     uint16_t  current_cps_unit;
@@ -325,19 +327,27 @@ static size_t _read_mkb_file(AACS *aacs, const char *file, void **pdata)
 
 static MKB *_mkb_open(AACS *aacs)
 {
-    size_t  size;
-    void   *data;
+    static const char * const paths[] = {
+        "AACS" DIR_SEP "MKB_RO.inf",
+        "AACS" DIR_SEP "DUPLICATE" DIR_SEP "MKB_RO.inf",
+        "AACS" DIR_SEP "MKBROM.AACS",
+        "AACS_BAK" DIR_SEP "MKBROM.AACS",
+    };
+    size_t  size = 0;
+    void   *data = NULL;
     MKB    *mkb;
+    unsigned i;
 
-    size = _read_mkb_file(aacs, "AACS" DIR_SEP "MKB_RO.inf", &data);
-    if (size < 4) {
-        /* retry with backup file */
+    for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
         X_FREE(data);
-        size = _read_mkb_file(aacs, "AACS" DIR_SEP "DUPLICATE" DIR_SEP "MKB_RO.inf", &data);
+        size = _read_mkb_file(aacs, paths[i], &data);
+        if (size >= 4) {
+            break;
+        }
     }
     if (size < 4) {
         X_FREE(data);
-        BD_DEBUG(DBG_AACS | DBG_CRIT, "Error reading MKB file (AACS/MKB_RO.inf)\n");
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "Error reading MKB file\n");
         return NULL;
     }
 
@@ -997,28 +1007,216 @@ static int _hddvd_mkb_present(AACS *aacs)
            _file_exists(aacs, "AACS_BAK" DIR_SEP "MKBROM.AACS");
 }
 
-static int _find_vuk(AACS *aacs, const uint8_t *disc_id, uint8_t *vuk)
+/*
+ * Load KEYDB title-entry keys for one HD DVD disc id.
+ * Returns -1 if no config file, 0 if config exists (outputs may still be empty).
+ */
+static int _hddvd_config_keys(AACS *aacs, const uint8_t *disc_id,
+                              uint8_t *vuk, int *have_vuk,
+                              uint8_t *mk, int *have_mk,
+                              uint8_t *vid, int *have_vid)
 {
     config_file *cf;
     const title_entry_list *ce;
-    int found = 0;
+
+    if (have_vuk) {
+        *have_vuk = 0;
+    }
+    if (have_mk) {
+        *have_mk = 0;
+    }
+    if (have_vid) {
+        *have_vid = 0;
+    }
 
     cf = keydbcfg_config_load(aacs->configfile_path, disc_id);
     if (!cf) {
-        return -1; /* no config */
+        return -1;
     }
 
     for (ce = cf->list; ce; ce = ce->next) {
-        if (!memcmp(ce->entry.discid, disc_id, 20) &&
-            memcmp(ce->entry.vuk, empty_key, 16)) {
-            memcpy(vuk, ce->entry.vuk, 16);
-            found = 1;
-            break;
+        if (memcmp(ce->entry.discid, disc_id, 20)) {
+            continue;
         }
+        if (have_vuk && vuk && memcmp(ce->entry.vuk, empty_key, 16)) {
+            memcpy(vuk, ce->entry.vuk, 16);
+            *have_vuk = 1;
+        }
+        if (have_mk && mk && memcmp(ce->entry.mk, empty_key, 16)) {
+            memcpy(mk, ce->entry.mk, 16);
+            *have_mk = 1;
+        }
+        if (have_vid && vid && memcmp(ce->entry.vid, empty_key, 16)) {
+            memcpy(vid, ce->entry.vid, 16);
+            *have_vid = 1;
+        }
+        break;
     }
 
     keydbcfg_config_file_close(cf);
-    return found;
+    return 0;
+}
+
+static int _hddvd_calc_mk(AACS *aacs, const uint8_t *disc_id)
+{
+    MKB *mkb;
+    config_file *cf;
+    int result;
+    uint8_t mk[16] = {0};
+
+    if (memcmp(aacs->mk, empty_key, 16)) {
+        return AACS_SUCCESS;
+    }
+
+    if (!aacs->no_cache && keycache_find("mk", disc_id, aacs->mk, 16)) {
+        BD_DEBUG(DBG_AACS, "Using cached MK (HD DVD)\n");
+        return AACS_SUCCESS;
+    }
+
+    BD_DEBUG(DBG_AACS, "Calculate HD DVD media key...\n");
+
+    mkb = _mkb_open(aacs);
+    if (!mkb) {
+        return AACS_ERROR_CORRUPTED_DISC;
+    }
+
+    aacs->mkb_version = mkb_version(mkb);
+
+    if (!aacs->no_cache) {
+        _update_rl(mkb);
+    }
+
+    cf = keydbcfg_config_load(aacs->configfile_path, disc_id);
+    if (!cf) {
+        mkb_close(mkb);
+        return AACS_ERROR_NO_CONFIG;
+    }
+    if (!cf->pkl && !cf->dkl) {
+        keydbcfg_config_file_close(cf);
+        mkb_close(mkb);
+        return AACS_ERROR_NO_PK;
+    }
+
+    result = mk_calculate(mk, mkb, cf->pkl, cf->dkl);
+    keydbcfg_config_file_close(cf);
+    mkb_close(mkb);
+
+    if (result == AACS_SUCCESS) {
+        memcpy(aacs->mk, mk, sizeof(aacs->mk));
+        if (!aacs->no_cache) {
+            keycache_save("mk", disc_id, mk, 16);
+        }
+    }
+
+    return result;
+}
+
+static int _hddvd_get_vid(AACS *aacs, const uint8_t *disc_id, const uint8_t *cfg_vid, int have_cfg_vid)
+{
+    uint8_t saved_disc_id[20];
+    int error_code;
+
+    if (memcmp(aacs->vid, empty_key, 16)) {
+        return AACS_SUCCESS;
+    }
+
+    if (!aacs->no_cache && keycache_find("vid", disc_id, aacs->vid, 16)) {
+        BD_DEBUG(DBG_AACS, "Using cached VID (HD DVD)\n");
+        return AACS_SUCCESS;
+    }
+
+    if (have_cfg_vid) {
+        char str[2*16+1];
+        BD_DEBUG(DBG_AACS, "Found HD DVD VID in KEYDB: %s\n",
+                 str_print_hex(str, cfg_vid, 16));
+        memcpy(aacs->vid, cfg_vid, 16);
+        aacs->poisoned_keys = 1;
+        return AACS_SUCCESS;
+    }
+
+    /* MMC path uses aacs->disc_id for key cache after a successful read */
+    memcpy(saved_disc_id, aacs->disc_id, 20);
+    memcpy(aacs->disc_id, disc_id, 20);
+    error_code = _read_vid(aacs);
+    if (error_code != AACS_SUCCESS) {
+        memcpy(aacs->disc_id, saved_disc_id, 20);
+    }
+
+    return error_code;
+}
+
+/*
+ * Obtain the volume unique key for one HD DVD title key file.
+ * Returns 1 on success, 0 on failure, -1 if no KEYDB.cfg exists at all.
+ */
+static int _hddvd_get_vuk(AACS *aacs, const uint8_t *disc_id, uint8_t *vuk)
+{
+    uint8_t cfg_vuk[16], cfg_mk[16], cfg_vid[16];
+    int have_vuk = 0, have_mk = 0, have_vid = 0;
+    int cfg_status;
+    crypto_error_t err;
+    char str[2*16+1];
+
+    /* Verified volume VUK from an earlier VTKF on this disc */
+    if (aacs->hddvd_vuk_valid) {
+        memcpy(vuk, aacs->hddvd_vuk, 16);
+        return 1;
+    }
+
+    cfg_status = _hddvd_config_keys(aacs, disc_id,
+                                    cfg_vuk, &have_vuk,
+                                    cfg_mk, &have_mk,
+                                    cfg_vid, &have_vid);
+    if (cfg_status < 0) {
+        /* Still allow cache / MKB+MMC without a config file for V */
+        have_vuk = have_mk = have_vid = 0;
+    }
+
+    if (have_vuk) {
+        BD_DEBUG(DBG_AACS, "Found HD DVD VUK in KEYDB: %s\n",
+                 str_print_hex(str, cfg_vuk, 16));
+        memcpy(vuk, cfg_vuk, 16);
+        aacs->poisoned_keys = 1;
+        return 1;
+    }
+
+    if (!aacs->no_cache && keycache_find("vuk", disc_id, vuk, 16)) {
+        BD_DEBUG(DBG_AACS, "Using cached VUK (HD DVD)\n");
+        return 1;
+    }
+
+    /* Media key */
+    if (!memcmp(aacs->mk, empty_key, 16)) {
+        if (!aacs->no_cache && keycache_find("mk", disc_id, aacs->mk, 16)) {
+            BD_DEBUG(DBG_AACS, "Using cached MK (HD DVD)\n");
+        } else if (have_mk) {
+            BD_DEBUG(DBG_AACS, "Found HD DVD MK in KEYDB: %s\n",
+                     str_print_hex(str, cfg_mk, 16));
+            memcpy(aacs->mk, cfg_mk, 16);
+            aacs->poisoned_keys = 1;
+        } else {
+            int mk_err = _hddvd_calc_mk(aacs, disc_id);
+            if (mk_err != AACS_SUCCESS) {
+                BD_DEBUG(DBG_AACS | DBG_CRIT, "HD DVD media key unavailable (%d)\n", mk_err);
+                return cfg_status < 0 ? -1 : 0;
+            }
+        }
+    }
+
+    /* Volume ID */
+    if (_hddvd_get_vid(aacs, disc_id, cfg_vid, have_vid) != AACS_SUCCESS) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "HD DVD volume ID unavailable\n");
+        return cfg_status < 0 ? -1 : 0;
+    }
+
+    err = crypto_aes_g(aacs->mk, aacs->vid, vuk);
+    if (err) {
+        LOG_CRYPTO_ERROR(DBG_AACS, "HD DVD VUK calculation failed", err);
+        return 0;
+    }
+
+    BD_DEBUG(DBG_AACS, "Calculated HD DVD VUK: %s\n", str_print_hex(str, vuk, 16));
+    return 1;
 }
 
 static int _tkf_append(AACS *aacs, AACS_TKF *tk)
@@ -1059,7 +1257,7 @@ static int _try_tkf(AACS *aacs, const char *file, int *saw_vtkf, int *config_mis
     BD_DEBUG(DBG_AACS, "HD DVD title key file %s disc ID: %s\n",
              file, str_print_hex(str, disc_id, 20));
 
-    vuk_status = _find_vuk(aacs, disc_id, vuk);
+    vuk_status = _hddvd_get_vuk(aacs, disc_id, vuk);
     if (vuk_status < 0) {
         *config_missing = 1;
         BD_DEBUG(DBG_AACS | DBG_CRIT, "No KEYDB.cfg for HD DVD disc ID %s\n",
@@ -1068,7 +1266,7 @@ static int _try_tkf(AACS *aacs, const char *file, int *saw_vtkf, int *config_mis
         return 0;
     }
     if (!vuk_status) {
-        BD_DEBUG(DBG_AACS | DBG_CRIT, "No VUK in KEYDB.cfg for HD DVD disc ID %s\n",
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "No usable VUK for HD DVD disc ID %s\n",
                  str_print_hex(str, disc_id, 20));
         X_FREE(data);
         return 0;
@@ -1076,12 +1274,29 @@ static int _try_tkf(AACS *aacs, const char *file, int *saw_vtkf, int *config_mis
 
     tk = tk_parse(data, size, vuk);
     X_FREE(data);
-    memset(vuk, 0, sizeof(vuk));
 
     if (!tk) {
         BD_DEBUG(DBG_AACS | DBG_CRIT, "Failed to parse title key file %s\n", file);
+        memset(vuk, 0, sizeof(vuk));
         return 0;
     }
+
+    /* VUK verified by VTKF MAC — remember for sibling title key files */
+    memcpy(aacs->hddvd_vuk, vuk, 16);
+    aacs->hddvd_vuk_valid = 1;
+    if (!aacs->no_cache && !aacs->poisoned_keys) {
+        keycache_save("vuk", disc_id, vuk, 16);
+        if (memcmp(aacs->mk, empty_key, 16)) {
+            keycache_save("mk", disc_id, aacs->mk, 16);
+        }
+        if (memcmp(aacs->vid, empty_key, 16)) {
+            keycache_save("vid", disc_id, aacs->vid, 16);
+        }
+    } else if (!aacs->no_cache) {
+        /* KEYDB-sourced keys: still cache VUK under this disc id */
+        keycache_save("vuk", disc_id, vuk, 16);
+    }
+    memset(vuk, 0, sizeof(vuk));
 
     if (!_tkf_append(aacs, tk)) {
         tk_free(&tk);

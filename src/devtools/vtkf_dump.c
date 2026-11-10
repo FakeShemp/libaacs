@@ -30,6 +30,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "read_file.h"
 
@@ -221,6 +223,167 @@ static int _pack_self_test(void)
     return 0;
 }
 
+/*
+ * Media key + volume ID → VUK (AES-G), then open a VTKF with no KEYDB V record.
+ * Mirrors the HD DVD waterfall when KEYDB only has M and I.
+ */
+static int _mi_vuk_self_test(void)
+{
+    static const uint8_t mk[16] = {
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf
+    };
+    static const uint8_t vid[16] = {
+        0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+        0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf
+    };
+    static const uint8_t kt1[16] = {
+        0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+        0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf
+    };
+    uint8_t vuk[16];
+    uint8_t buf[AACS_TKF_LEN];
+    uint8_t enc[16];
+    uint8_t disc_id[20];
+    AACS_TKF *tk;
+    crypto_error_t err;
+    char disc_id_hex[41];
+    char mk_hex[33], vid_hex[33];
+    char dir[128];
+    char path[256], keydb_path[256], cmd[512];
+    FILE *fp;
+    int status;
+
+    err = crypto_aes_g(mk, vid, vuk);
+    if (err) {
+        fprintf(stderr, "M+I self-test: AES-G failed\n");
+        return 1;
+    }
+
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, "DVD_HD_V_TKF", 12);
+    buf[12] = (AACS_TKF_LEN >> 24) & 0xff;
+    buf[13] = (AACS_TKF_LEN >> 16) & 0xff;
+    buf[14] = (AACS_TKF_LEN >> 8) & 0xff;
+    buf[15] = AACS_TKF_LEN & 0xff;
+    memcpy(buf + 16, "VPLST000.XPL", 12);
+
+    buf[AACS_TKF_ENTRY_OFF] = 0x80;
+    if (crypto_aes128e(vuk, kt1, enc)) {
+        fprintf(stderr, "M+I self-test: encrypt failed\n");
+        return 1;
+    }
+    memcpy(buf + AACS_TKF_ENTRY_OFF + 4, enc, 16);
+
+    if (crypto_aes_cmac(buf, AACS_TKF_MAC_OFF, vuk, buf + AACS_TKF_MAC_OFF)) {
+        fprintf(stderr, "M+I self-test: CMAC failed\n");
+        return 1;
+    }
+
+    tk = tk_parse(buf, sizeof(buf), vuk);
+    if (!tk || !tk->present[1] || memcmp(tk->key[1], kt1, 16)) {
+        fprintf(stderr, "M+I self-test: tk_parse failed\n");
+        tk_free(&tk);
+        return 1;
+    }
+    crypto_aacs_title_hash(buf, AACS_TKF_LEN, disc_id);
+    str_print_hex(disc_id_hex, disc_id, 20);
+    str_print_hex(mk_hex, mk, 16);
+    str_print_hex(vid_hex, vid, 16);
+    tk_free(&tk);
+    memset(vuk, 0, sizeof(vuk));
+
+    snprintf(dir, sizeof(dir), "/tmp/libaacs_mi_test_%ld", (long)getpid());
+    if (mkdir(dir, 0755)) {
+        perror("mkdir");
+        return 1;
+    }
+
+    snprintf(path, sizeof(path), "%s/AACS", dir);
+    if (mkdir(path, 0755)) {
+        perror("mkdir");
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s/AACS/MKBROM.AACS", dir);
+    fp = fopen(path, "wb");
+    if (!fp || fwrite("fake", 1, 4, fp) != 4) {
+        fprintf(stderr, "M+I self-test: write MKBROM failed\n");
+        if (fp) {
+            fclose(fp);
+        }
+        return 1;
+    }
+    fclose(fp);
+
+    snprintf(path, sizeof(path), "%s/AACS/VTKF000.AACS", dir);
+    fp = fopen(path, "wb");
+    if (!fp || fwrite(buf, 1, AACS_TKF_LEN, fp) != AACS_TKF_LEN) {
+        fprintf(stderr, "M+I self-test: write VTKF failed\n");
+        if (fp) {
+            fclose(fp);
+        }
+        return 1;
+    }
+    fclose(fp);
+
+    /* KEYDB with M and I only — no V */
+    snprintf(keydb_path, sizeof(keydb_path), "%s/KEYDB.cfg", dir);
+    fp = fopen(keydb_path, "w");
+    if (!fp) {
+        perror("KEYDB");
+        return 1;
+    }
+    fprintf(fp, "0x%s = MI_TEST | M | 0x%s | I | 0x%s\n",
+            disc_id_hex, mk_hex, vid_hex);
+    fclose(fp);
+
+    snprintf(cmd, sizeof(cmd),
+             "AACS_NO_CACHE=1 AACS_DEBUG_MASK=0 ./aacs_info -s '%s' '%s' 2>&1",
+             dir, keydb_path);
+    fp = popen(cmd, "r");
+    if (!fp) {
+        fprintf(stderr, "M+I self-test: aacs_info not runnable (build it first)\n");
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        if (system(cmd) != 0) {
+            /* ignore cleanup errors */
+        }
+        return 1;
+    }
+
+    status = 1;
+    {
+        char line[512];
+        int got_hd = 0, got_ok = 0;
+        while (fgets(line, sizeof(line), fp)) {
+            if (strstr(line, "libaacs open succeed")) {
+                got_ok = 1;
+            }
+            if (strstr(line, "Media  : HD DVD")) {
+                got_hd = 1;
+            }
+            if (strstr(line, disc_id_hex) || strstr(line, disc_id_hex)) {
+                /* disc id printed */
+            }
+        }
+        status = pclose(fp);
+        if (status || !got_ok || !got_hd) {
+            fprintf(stderr, "M+I self-test: aacs_info open failed (status=%d ok=%d hd=%d)\n",
+                    status, got_ok, got_hd);
+            snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+            if (system(cmd) != 0) {
+            }
+            return 1;
+        }
+    }
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (system(cmd) != 0) {
+    }
+
+    printf("M+I VUK self-test OK (disc id %s)\n", disc_id_hex);
+    return 0;
+}
+
 static int _self_test(void)
 {
     static const uint8_t vuk[16] = {
@@ -310,6 +473,10 @@ static int _self_test(void)
     printf("title key self-test OK\n");
     _tk_dump(tk);
     tk_free(&tk);
+
+    if (_mi_vuk_self_test()) {
+        return 1;
+    }
 
     return _pack_self_test();
 }
