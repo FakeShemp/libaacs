@@ -34,6 +34,7 @@
 #include "mk.h"
 #include "mkb.h"
 #include "unit_key.h"
+#include "title_key.h"
 #include "file/file.h"
 #include "file/keydbcfg.h"
 #include "util/macro.h"
@@ -43,6 +44,13 @@
 #include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
+#include <ctype.h>
+
+#ifdef _WIN32
+# include <windows.h>
+#else
+# include <dirent.h>
+#endif
 
 
 #define SECTOR_LEN       2048  /* bus encryption block size */
@@ -73,6 +81,11 @@ struct aacs {
 
     /* Unit keys */
     AACS_UK  *uk;
+
+    /* HD DVD title keys */
+    int        hd_dvd;
+    unsigned   num_tkf;
+    AACS_TKF **tkf;
 
     /* CPS unit of currently selected title */
     uint16_t  current_cps_unit;
@@ -911,6 +924,358 @@ static int _calc_title_hash(AACS *aacs)
     return result;
 }
 
+/*
+ * HD DVD
+ */
+
+static AACS_FILE_H *_file_open_quiet(AACS *aacs, const char *file)
+{
+    AACS_FILE_H *fp = NULL;
+    char        *f_name;
+
+    if (aacs->fopen) {
+        fp = aacs->fopen(aacs->fopen_handle, file);
+    } else if (aacs->path) {
+        f_name = str_printf("%s" DIR_SEP "%s", aacs->path, file);
+        if (f_name) {
+            fp = file_open(f_name, "rb");
+            X_FREE(f_name);
+        }
+    }
+
+    return fp;
+}
+
+static int _file_exists(AACS *aacs, const char *file)
+{
+    AACS_FILE_H *fp = _file_open_quiet(aacs, file);
+    if (!fp) {
+        return 0;
+    }
+    file_close(fp);
+    return 1;
+}
+
+static size_t _read_file_quiet(AACS *aacs, const char *file, void **data)
+{
+    AACS_FILE_H *fp;
+    int64_t f_size;
+    size_t size;
+
+    *data = NULL;
+
+    fp = _file_open_quiet(aacs, file);
+    if (!fp) {
+        return 0;
+    }
+
+    f_size = file_size(fp);
+    size = f_size;
+    if (f_size <= 0 || f_size != (int64_t)size) {
+        file_close(fp);
+        return 0;
+    }
+
+    *data = malloc(size);
+    if (*data) {
+        if (file_read(fp, *data, f_size) != f_size) {
+            X_FREE(*data);
+        }
+    }
+
+    file_close(fp);
+    return *data ? size : 0;
+}
+
+static int _hddvd_mkb_present(AACS *aacs)
+{
+    return _file_exists(aacs, "AACS" DIR_SEP "MKBROM.AACS") ||
+           _file_exists(aacs, "AACS_BAK" DIR_SEP "MKBROM.AACS");
+}
+
+static int _find_vuk(AACS *aacs, const uint8_t *disc_id, uint8_t *vuk)
+{
+    config_file *cf;
+    const title_entry_list *ce;
+    int found = 0;
+
+    cf = keydbcfg_config_load(aacs->configfile_path, disc_id);
+    if (!cf) {
+        return -1; /* no config */
+    }
+
+    for (ce = cf->list; ce; ce = ce->next) {
+        if (!memcmp(ce->entry.discid, disc_id, 20) &&
+            memcmp(ce->entry.vuk, empty_key, 16)) {
+            memcpy(vuk, ce->entry.vuk, 16);
+            found = 1;
+            break;
+        }
+    }
+
+    keydbcfg_config_file_close(cf);
+    return found;
+}
+
+static int _tkf_append(AACS *aacs, AACS_TKF *tk)
+{
+    AACS_TKF **tmp = realloc(aacs->tkf, (aacs->num_tkf + 1) * sizeof(*aacs->tkf));
+    if (!tmp) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "Out of memory\n");
+        return 0;
+    }
+    aacs->tkf = tmp;
+    aacs->tkf[aacs->num_tkf++] = tk;
+    return 1;
+}
+
+static int _try_tkf(AACS *aacs, const char *file, int *saw_vtkf, int *config_missing)
+{
+    void *data = NULL;
+    size_t size;
+    uint8_t disc_id[20];
+    uint8_t vuk[16];
+    AACS_TKF *tk;
+    int vuk_status;
+    char str[2*20+1];
+
+    size = _read_file_quiet(aacs, file, &data);
+    if (!size) {
+        return 0;
+    }
+
+    if (size != AACS_TKF_LEN || memcmp(data, "DVD_HD_V_TKF", 12)) {
+        BD_DEBUG(DBG_AACS, "Ignoring non-VTKF file %s (%zu bytes)\n", file, size);
+        X_FREE(data);
+        return 0;
+    }
+
+    *saw_vtkf = 1;
+    crypto_aacs_title_hash(data, size, disc_id);
+    BD_DEBUG(DBG_AACS, "HD DVD title key file %s disc ID: %s\n",
+             file, str_print_hex(str, disc_id, 20));
+
+    vuk_status = _find_vuk(aacs, disc_id, vuk);
+    if (vuk_status < 0) {
+        *config_missing = 1;
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "No KEYDB.cfg for HD DVD disc ID %s\n",
+                 str_print_hex(str, disc_id, 20));
+        X_FREE(data);
+        return 0;
+    }
+    if (!vuk_status) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "No VUK in KEYDB.cfg for HD DVD disc ID %s\n",
+                 str_print_hex(str, disc_id, 20));
+        X_FREE(data);
+        return 0;
+    }
+
+    tk = tk_parse(data, size, vuk);
+    X_FREE(data);
+    memset(vuk, 0, sizeof(vuk));
+
+    if (!tk) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "Failed to parse title key file %s\n", file);
+        return 0;
+    }
+
+    if (!_tkf_append(aacs, tk)) {
+        tk_free(&tk);
+        return 0;
+    }
+
+    BD_DEBUG(DBG_AACS, "Loaded HD DVD title keys from %s (%s, %u keys)\n",
+             file, tk->playlist, tk->num_keys);
+    return 1;
+}
+
+static int _ascii_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static int _is_vtkf_name(const char *name)
+{
+    size_t len;
+    unsigned i;
+
+    if (!name) {
+        return 0;
+    }
+
+    /* VTKF.AACS */
+    if (_ascii_ieq(name, "VTKF.AACS")) {
+        return 1;
+    }
+
+    /* VTKFnnn.AACS */
+    len = strlen(name);
+    if (len != 12) {
+        return 0;
+    }
+    if (tolower((unsigned char)name[0]) != 'v' ||
+        tolower((unsigned char)name[1]) != 't' ||
+        tolower((unsigned char)name[2]) != 'k' ||
+        tolower((unsigned char)name[3]) != 'f' ||
+        !_ascii_ieq(name + 7, ".AACS")) {
+        return 0;
+    }
+    for (i = 0; i < 3; i++) {
+        if (!isdigit((unsigned char)name[4 + i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int _scan_vtkf_dir(AACS *aacs, const char *dir, int *saw_vtkf, int *config_missing)
+{
+    char *path;
+    int found = 0;
+
+    if (!aacs->path || aacs->fopen) {
+        return 0;
+    }
+
+    path = str_printf("%s" DIR_SEP "%s", aacs->path, dir);
+    if (!path) {
+        return 0;
+    }
+
+#ifdef _WIN32
+    {
+        char *pattern = str_printf("%s" DIR_SEP "*", path);
+        WIN32_FIND_DATAA fd;
+        HANDLE h;
+
+        if (!pattern) {
+            X_FREE(path);
+            return 0;
+        }
+
+        h = FindFirstFileA(pattern, &fd);
+        X_FREE(pattern);
+        if (h == INVALID_HANDLE_VALUE) {
+            X_FREE(path);
+            return 0;
+        }
+
+        found = 1;
+        do {
+            char *rel;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                continue;
+            }
+            if (!_is_vtkf_name(fd.cFileName)) {
+                continue;
+            }
+            rel = str_printf("%s" DIR_SEP "%s", dir, fd.cFileName);
+            if (rel) {
+                _try_tkf(aacs, rel, saw_vtkf, config_missing);
+                X_FREE(rel);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    {
+        DIR *d = opendir(path);
+        struct dirent *de;
+
+        if (!d) {
+            X_FREE(path);
+            return 0;
+        }
+
+        found = 1;
+        while ((de = readdir(d))) {
+            char *rel;
+            if (!_is_vtkf_name(de->d_name)) {
+                continue;
+            }
+            rel = str_printf("%s" DIR_SEP "%s", dir, de->d_name);
+            if (rel) {
+                _try_tkf(aacs, rel, saw_vtkf, config_missing);
+                X_FREE(rel);
+            }
+        }
+        closedir(d);
+    }
+#endif
+
+    X_FREE(path);
+    return found;
+}
+
+static void _probe_vtkf_dir(AACS *aacs, const char *dir, int *saw_vtkf, int *config_missing)
+{
+    char *name;
+    unsigned i;
+
+    /* Prefer listing the directory when the disc root is a real path. */
+    if (_scan_vtkf_dir(aacs, dir, saw_vtkf, config_missing)) {
+        return;
+    }
+
+    /* Custom fopen (or unlistable path): probe standard names. */
+    name = str_printf("%s" DIR_SEP "VTKF.AACS", dir);
+    if (name) {
+        _try_tkf(aacs, name, saw_vtkf, config_missing);
+        X_FREE(name);
+    }
+
+    for (i = 0; i < 1000; i++) {
+        name = str_printf("%s" DIR_SEP "VTKF%03u.AACS", dir, i);
+        if (!name) {
+            break;
+        }
+        _try_tkf(aacs, name, saw_vtkf, config_missing);
+        X_FREE(name);
+    }
+}
+
+static int _open_hddvd(AACS *aacs)
+{
+    int saw_vtkf = 0;
+    int config_missing = 0;
+
+    BD_DEBUG(DBG_AACS, "Trying HD DVD AACS path...\n");
+
+    if (!_hddvd_mkb_present(aacs)) {
+        return AACS_ERROR_CORRUPTED_DISC;
+    }
+
+    _probe_vtkf_dir(aacs, "AACS", &saw_vtkf, &config_missing);
+    if (!aacs->num_tkf) {
+        _probe_vtkf_dir(aacs, "AACS_BAK", &saw_vtkf, &config_missing);
+    }
+
+    if (aacs->num_tkf > 0) {
+        aacs->hd_dvd = 1;
+        memcpy(aacs->disc_id, aacs->tkf[0]->disc_id, 20);
+        BD_DEBUG(DBG_AACS, "HD DVD AACS initialized (%u title key file(s))\n", aacs->num_tkf);
+        return AACS_SUCCESS;
+    }
+
+    if (!saw_vtkf) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "HD DVD MKB found but no video title key files\n");
+        return AACS_ERROR_CORRUPTED_DISC;
+    }
+
+    if (config_missing) {
+        return AACS_ERROR_NO_CONFIG;
+    }
+
+    return AACS_ERROR_NO_PK;
+}
+
 static int _get_bus_encryption_enabled(AACS *aacs)
 {
     if (!aacs->cc) {
@@ -1111,7 +1476,16 @@ int aacs_open_device(AACS *aacs, const char *path, const char *configfile_path)
 
     error_code = _calc_title_hash(aacs);
     if (error_code != AACS_SUCCESS) {
-        return error_code;
+        /* Blu-ray unit key file missing: try HD DVD layout */
+        error_code = _open_hddvd(aacs);
+        if (error_code == AACS_SUCCESS) {
+            BD_DEBUG(DBG_AACS, "AACS initialized (HD DVD)!\n");
+            return AACS_SUCCESS;
+        }
+        if (_hddvd_mkb_present(aacs)) {
+            return error_code;
+        }
+        return AACS_ERROR_CORRUPTED_DISC;
     }
 
     BD_DEBUG(DBG_AACS, "Starting AACS waterfall...\n");
@@ -1139,6 +1513,8 @@ int aacs_open_device(AACS *aacs, const char *path, const char *configfile_path)
 
 void aacs_close(AACS *aacs)
 {
+    unsigned i;
+
     if (!aacs)
         return;
 
@@ -1146,6 +1522,11 @@ void aacs_close(AACS *aacs)
     X_FREE(aacs->configfile_path);
 
     uk_free(&aacs->uk);
+
+    for (i = 0; i < aacs->num_tkf; i++) {
+        tk_free(&aacs->tkf[i]);
+    }
+    X_FREE(aacs->tkf);
 
     X_FREE(aacs->path);
 
@@ -1246,6 +1627,11 @@ const uint8_t *aacs_get_disc_id(AACS *aacs)
     }
 
     return NULL;
+}
+
+int aacs_get_hd_dvd(AACS *aacs)
+{
+    return aacs && aacs->hd_dvd;
 }
 
 const uint8_t *aacs_get_content_cert_id(AACS *aacs)

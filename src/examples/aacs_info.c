@@ -142,6 +142,7 @@ int main (int argc, char **argv)
     const uint8_t *cc_id      = aacs_get_content_cert_id(aacs);
     char           s[65];
 
+    printf("Media  : %s\n", aacs_get_hd_dvd(aacs) ? "HD DVD" : "Blu-ray");
     if (!silent || id)
     printf("Disc ID: %s\n", id  ? _hex2str(s, id,  20) : "???");
     if (!silent || vid)

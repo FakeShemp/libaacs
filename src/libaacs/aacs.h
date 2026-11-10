@@ -169,6 +169,11 @@ AACS_PUBLIC const uint8_t *aacs_get_content_cert_id(AACS *aacs);
 AACS_PUBLIC const uint8_t *aacs_get_bdj_root_cert_hash(AACS *aacs);
 AACS_PUBLIC const uint8_t *aacs2_get_bdj_root_cert_hash(AACS *aacs);
 
+/**
+ * Returns 1 if the opened disc is an HD DVD (title keys loaded from VTKF).
+ */
+AACS_PUBLIC int aacs_get_hd_dvd(AACS *aacs);
+
 /*
  * AACS Online
  */

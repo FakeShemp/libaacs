@@ -275,6 +275,61 @@ crypto_error_t crypto_aes_cmac_16(const unsigned char *data, const unsigned char
     return err;
 }
 
+crypto_error_t crypto_aes_cmac(const unsigned char *data, size_t len,
+                               const unsigned char *aes_key, unsigned char *cmac)
+{
+    gcry_error_t err;
+    uint8_t k1[16], k2[16];
+    uint8_t x[16];
+    uint8_t y[16];
+    size_t n, i, j;
+    int complete;
+
+    err = _cmac_key(aes_key, k1, k2);
+    if (err)
+        return err;
+
+    memset(x, 0, 16);
+
+    if (len == 0) {
+        /* one padded block: 0x80 || 0x00... XOR K2 */
+        memset(y, 0, 16);
+        y[0] = 0x80;
+        for (j = 0; j < 16; j++) {
+            y[j] ^= k2[j];
+        }
+        return crypto_aes128e(aes_key, y, cmac);
+    }
+
+    complete = (len % 16) == 0;
+    n = (len + 15) / 16;
+
+    for (i = 0; i + 1 < n; i++) {
+        for (j = 0; j < 16; j++) {
+            y[j] = x[j] ^ data[i * 16 + j];
+        }
+        err = crypto_aes128e(aes_key, y, x);
+        if (err)
+            return err;
+    }
+
+    if (complete) {
+        for (j = 0; j < 16; j++) {
+            y[j] = x[j] ^ data[(n - 1) * 16 + j] ^ k1[j];
+        }
+    } else {
+        size_t rem = len % 16;
+        memset(y, 0, 16);
+        memcpy(y, data + (n - 1) * 16, rem);
+        y[rem] = 0x80;
+        for (j = 0; j < 16; j++) {
+            y[j] ^= x[j] ^ k2[j];
+        }
+    }
+
+    return crypto_aes128e(aes_key, y, cmac);
+}
+
 /*
  *
  */

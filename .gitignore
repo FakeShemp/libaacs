@@ -28,6 +28,7 @@ aacs_info
 cci_dump
 mkb_dump
 uk_dump
+vtkf_dump
 src/file/keydbcfg-lexer.c
 src/file/keydbcfg-parser.c
 src/file/keydbcfg-parser.h

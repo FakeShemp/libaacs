@@ -28,6 +28,8 @@ libaacs_la_SOURCES=\
 	src/libaacs/mmc.c \
 	src/libaacs/unit_key.h \
 	src/libaacs/unit_key.c \
+	src/libaacs/title_key.h \
+	src/libaacs/title_key.c \
 	src/file/dirs.h \
 	src/file/file.h \
 	src/file/file.c \
@@ -91,7 +93,7 @@ clean-lex-yacc:
 # programs
 #
 
-noinst_PROGRAMS = parser_test uk_dump mkb_dump cci_dump
+noinst_PROGRAMS = parser_test uk_dump mkb_dump cci_dump vtkf_dump
 bin_PROGRAMS = aacs_info
 
 parser_test_SOURCES = \
@@ -134,6 +136,18 @@ cci_dump_SOURCES = \
 	src/libaacs/cci.c \
 	src/util/logging.c
 cci_dump_CFLAGS = -std=c99
+
+vtkf_dump_SOURCES = \
+	src/devtools/vtkf_dump.c \
+	src/devtools/read_file.h \
+	src/libaacs/title_key.h \
+	src/libaacs/title_key.c \
+	src/libaacs/crypto.h \
+	src/libaacs/crypto.c \
+	src/util/strutl.c \
+	src/util/logging.c
+vtkf_dump_CFLAGS = -std=c99
+vtkf_dump_LDADD = $(LIBGCRYPT_LIBS) $(GPG_ERROR_LIBS)
 
 aacs_info_SOURCES = src/examples/aacs_info.c
 aacs_info_CFLAGS = -std=c99
