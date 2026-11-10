@@ -36,6 +36,7 @@
 #include "unit_key.h"
 #include "title_key.h"
 #include "pack.h"
+#include "wrap.h"
 #include "file/file.h"
 #include "file/keydbcfg.h"
 #include "util/macro.h"
@@ -1957,6 +1958,15 @@ int aacs_decrypt_pack(AACS *aacs, uint8_t *buf, const uint8_t *cpi)
     }
 
     return pack_decrypt(buf, tk->key[slot], use_cpi);
+}
+
+int aacs_decrypt_file(AACS *aacs, uint8_t *buf, size_t len)
+{
+    if (!aacs || !buf || !aacs->hd_dvd || !aacs->num_tkf || !aacs->tkf) {
+        return 0;
+    }
+
+    return wrap_decrypt_buffer(buf, len, aacs->tkf, aacs->num_tkf);
 }
 
 const uint8_t *aacs_get_content_cert_id(AACS *aacs)

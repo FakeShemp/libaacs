@@ -23,6 +23,7 @@
 
 #include "libaacs/title_key.h"
 #include "libaacs/pack.h"
+#include "libaacs/wrap.h"
 #include "libaacs/crypto.h"
 #include "util/strutl.h"
 #include "util/macro.h"
@@ -220,6 +221,150 @@ static int _pack_self_test(void)
     }
 
     printf("pack self-test OK\n");
+    return 0;
+}
+
+static int _wrap_self_test(void)
+{
+    static const uint8_t kt1[16] = {
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11
+    };
+    static const uint8_t kt2[16] = {
+        0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+        0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22
+    };
+    static const char name[] = "extras.AACS";
+    enum { data_len = 380 };
+    uint8_t plain[AACS_WRAP_HEADER_LEN + data_len];
+    uint8_t enc[AACS_WRAP_HEADER_LEN + data_len];
+    uint8_t wrong[AACS_WRAP_HEADER_LEN + data_len];
+    AACS_TKF tk_ok, tk_bad;
+    AACS_TKF *tkfs[2];
+    size_t span;
+    unsigned i;
+
+    memset(&tk_ok, 0, sizeof(tk_ok));
+    memset(&tk_bad, 0, sizeof(tk_bad));
+    tk_ok.present[2] = 1;
+    memcpy(tk_ok.key[2], kt2, 16);
+    tk_bad.present[2] = 1;
+    memcpy(tk_bad.key[2], kt1, 16);
+
+    memset(plain, 0, sizeof(plain));
+    memcpy(plain, "AACS", 4);
+    plain[4] = 1;
+    plain[5] = 0x00;
+    plain[6] = 0x02; /* slot 2 */
+    plain[8] = (data_len >> 16) & 0xff;
+    plain[9] = (data_len >> 8) & 0xff;
+    plain[10] = data_len & 0xff;
+    memcpy(plain + AACS_WRAP_NAME_OFF, name, sizeof(name)); /* includes NUL */
+    for (i = 0; i < data_len; i++) {
+        plain[AACS_WRAP_HEADER_LEN + i] = (uint8_t)(i * 5 + 9);
+    }
+
+    memcpy(enc, plain, sizeof(enc));
+    span = (AACS_WRAP_NAME_LEN + data_len) / 16 * 16;
+    if (!_cbc_encrypt_aacs(kt2, enc + AACS_WRAP_NAME_OFF, span)) {
+        fprintf(stderr, "wrap self-test: encrypt failed\n");
+        return 1;
+    }
+
+    if (!wrap_encrypted(enc, sizeof(enc))) {
+        fprintf(stderr, "wrap self-test: expected encrypted\n");
+        return 1;
+    }
+    if (wrap_encrypted(plain, sizeof(plain))) {
+        fprintf(stderr, "wrap self-test: clear wrapper should not look encrypted\n");
+        return 1;
+    }
+
+    /* wrong key leaves ciphertext alone */
+    memcpy(wrong, enc, sizeof(wrong));
+    if (wrap_decrypt(wrong, sizeof(wrong), &tk_bad)) {
+        fprintf(stderr, "wrap self-test: wrong key should fail\n");
+        return 1;
+    }
+    if (memcmp(wrong, enc, sizeof(enc))) {
+        fprintf(stderr, "wrap self-test: wrong key modified buffer\n");
+        return 1;
+    }
+
+    /* right key restores plaintext */
+    if (!wrap_decrypt(enc, sizeof(enc), &tk_ok)) {
+        fprintf(stderr, "wrap self-test: decrypt failed\n");
+        return 1;
+    }
+    if (memcmp(enc, plain, sizeof(plain))) {
+        fprintf(stderr, "wrap self-test: plaintext mismatch\n");
+        return 1;
+    }
+
+    /* HDDVDACA with one encrypted entry; matching key is the second VTKF tried */
+    {
+        enum { payload_len = 64 };
+        uint8_t entry[AACS_WRAP_HEADER_LEN + payload_len + 4];
+        uint8_t aca[32 + 14 + 32 + sizeof(entry)];
+        size_t entry_off = 32 + 14 + 32;
+        size_t entry_span;
+
+        memset(entry, 0, sizeof(entry));
+        memcpy(entry, "AACS", 4);
+        entry[4] = 1;
+        entry[5] = 0x00;
+        entry[6] = 0x02;
+        entry[8] = (payload_len >> 16) & 0xff;
+        entry[9] = (payload_len >> 8) & 0xff;
+        entry[10] = payload_len & 0xff;
+        memcpy(entry + AACS_WRAP_NAME_OFF, "item.es.AACS", 12);
+        for (i = 0; i < payload_len; i++) {
+            entry[AACS_WRAP_HEADER_LEN + i] = (uint8_t)(i + 1);
+        }
+        entry[AACS_WRAP_HEADER_LEN + payload_len] = 0;
+        entry[AACS_WRAP_HEADER_LEN + payload_len + 1] = 0;
+        entry[AACS_WRAP_HEADER_LEN + payload_len + 2] = 0;
+        entry[AACS_WRAP_HEADER_LEN + payload_len + 3] = 7;
+
+        entry_span = (AACS_WRAP_NAME_LEN + payload_len) / 16 * 16;
+        if (!_cbc_encrypt_aacs(kt2, entry + AACS_WRAP_NAME_OFF, entry_span)) {
+            fprintf(stderr, "wrap self-test: ACA encrypt failed\n");
+            return 1;
+        }
+
+        memset(aca, 0, sizeof(aca));
+        memcpy(aca, "HDDVDACA", 8);
+        aca[12] = 0x00;
+        aca[13] = 0x01; /* one entry */
+        /* dirent at 32: BE32 offset, BE32 size, ... name_len at 45 */
+        aca[32] = (entry_off >> 24) & 0xff;
+        aca[33] = (entry_off >> 16) & 0xff;
+        aca[34] = (entry_off >> 8) & 0xff;
+        aca[35] = entry_off & 0xff;
+        aca[36] = (sizeof(entry) >> 24) & 0xff;
+        aca[37] = (sizeof(entry) >> 16) & 0xff;
+        aca[38] = (sizeof(entry) >> 8) & 0xff;
+        aca[39] = sizeof(entry) & 0xff;
+        aca[32 + 13] = 0; /* empty name in directory */
+        memcpy(aca + entry_off, entry, sizeof(entry));
+
+        tkfs[0] = &tk_bad;
+        tkfs[1] = &tk_ok;
+        if (!wrap_decrypt_buffer(aca, sizeof(aca), tkfs, 2)) {
+            fprintf(stderr, "wrap self-test: ACA decrypt failed\n");
+            return 1;
+        }
+        if (wrap_encrypted(aca + entry_off, sizeof(entry))) {
+            fprintf(stderr, "wrap self-test: ACA entry still encrypted\n");
+            return 1;
+        }
+        if (memcmp(aca + entry_off + AACS_WRAP_NAME_OFF, "item.es.AACS", 12)) {
+            fprintf(stderr, "wrap self-test: ACA name not restored\n");
+            return 1;
+        }
+    }
+
+    printf("wrap self-test OK\n");
     return 0;
 }
 
@@ -478,7 +623,11 @@ static int _self_test(void)
         return 1;
     }
 
-    return _pack_self_test();
+    if (_pack_self_test()) {
+        return 1;
+    }
+
+    return _wrap_self_test();
 }
 
 int main(int argc, char **argv)

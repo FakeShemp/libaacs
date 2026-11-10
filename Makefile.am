@@ -32,6 +32,8 @@ libaacs_la_SOURCES=\
 	src/libaacs/title_key.c \
 	src/libaacs/pack.h \
 	src/libaacs/pack.c \
+	src/libaacs/wrap.h \
+	src/libaacs/wrap.c \
 	src/file/dirs.h \
 	src/file/file.h \
 	src/file/file.c \
@@ -146,6 +148,8 @@ vtkf_dump_SOURCES = \
 	src/libaacs/title_key.c \
 	src/libaacs/pack.h \
 	src/libaacs/pack.c \
+	src/libaacs/wrap.h \
+	src/libaacs/wrap.c \
 	src/libaacs/crypto.h \
 	src/libaacs/crypto.c \
 	src/util/strutl.c \

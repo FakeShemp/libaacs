@@ -21,6 +21,7 @@
 #ifndef AACS_H_
 #define AACS_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifndef AACS_PUBLIC
@@ -177,6 +178,17 @@ AACS_PUBLIC int aacs_select_hd_dvd_playlist(AACS *aacs, const char *playlist);
  * @return  1 on success (including clear/nav packs), 0 on error
  */
 AACS_PUBLIC int aacs_decrypt_pack(AACS *aacs, uint8_t *buf, const uint8_t *cpi);
+
+/**
+ * Decrypt an HD DVD Advanced Content file buffer in place.
+ *
+ * Handles a single AACS-wrapped file, or every wrapped entry inside an
+ * HDDVDACA archive. All loaded title key files are tried. Already-clear or
+ * non-wrapped buffers are left unchanged.
+ *
+ * @return  1 on success (including nothing to decrypt), 0 on error
+ */
+AACS_PUBLIC int aacs_decrypt_file(AACS *aacs, uint8_t *buf, size_t len);
 
 /*
  * Disc information
