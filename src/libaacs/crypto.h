@@ -42,6 +42,8 @@ BD_PRIVATE crypto_error_t crypto_aes128e(const uint8_t *key, const uint8_t *data
 BD_PRIVATE crypto_error_t crypto_aes128d(const uint8_t *key, const uint8_t *data, uint8_t *dst) BD_USED;
 BD_PRIVATE crypto_error_t crypto_aesg3(const uint8_t *D, uint8_t *lsubk, uint8_t* rsubk,
                              uint8_t *pk) BD_USED;   // returns left, centre, right keys
+/* AES-G(key, data) = AES-128D(key, data) XOR data */
+BD_PRIVATE crypto_error_t crypto_aes_g(const uint8_t *key, const uint8_t *data, uint8_t *dst) BD_USED;
 BD_PRIVATE crypto_error_t crypto_aes_cmac_16(const unsigned char *data, const unsigned char *aes_key, unsigned char *cmac) BD_USED;
 BD_PRIVATE crypto_error_t crypto_aes_cmac(const unsigned char *data, size_t len,
                                           const unsigned char *aes_key, unsigned char *cmac) BD_USED;

@@ -157,6 +157,27 @@ AACS_PUBLIC int  aacs_decrypt_unit(AACS *aacs, uint8_t *buf);
  */
 AACS_PUBLIC int  aacs_decrypt_bus(AACS *aacs, uint8_t *buf);
 
+/**
+ * Select HD DVD title key file by associated playlist name.
+ *
+ * playlist is e.g. "VPLST090.XPL". NULL or empty selects the Standard Content
+ * file (empty playlist name in the VTKF), or the first loaded file if none.
+ *
+ * @return  1 on success, 0 if not an HD DVD or no matching title key file
+ */
+AACS_PUBLIC int aacs_select_hd_dvd_playlist(AACS *aacs, const char *playlist);
+
+/**
+ * Decrypt one HD DVD EVOB pack (2048 bytes) in place.
+ *
+ * If cpi is non-NULL, that 16-byte CPI is used. If cpi is NULL, the CPI from
+ * the last navigation pack passed to this function is used. Navigation packs
+ * update the stored CPI and are left unchanged.
+ *
+ * @return  1 on success (including clear/nav packs), 0 on error
+ */
+AACS_PUBLIC int aacs_decrypt_pack(AACS *aacs, uint8_t *buf, const uint8_t *cpi);
+
 /*
  * Disc information
  */

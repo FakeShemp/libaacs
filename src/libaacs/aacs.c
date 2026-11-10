@@ -35,6 +35,7 @@
 #include "mkb.h"
 #include "unit_key.h"
 #include "title_key.h"
+#include "pack.h"
 #include "file/file.h"
 #include "file/keydbcfg.h"
 #include "util/macro.h"
@@ -86,6 +87,9 @@ struct aacs {
     int        hd_dvd;
     unsigned   num_tkf;
     AACS_TKF **tkf;
+    unsigned   current_tkf;
+    uint8_t    pack_cpi[16];
+    uint8_t    pack_cpi_valid;
 
     /* CPS unit of currently selected title */
     uint16_t  current_cps_unit;
@@ -1258,8 +1262,18 @@ static int _open_hddvd(AACS *aacs)
     }
 
     if (aacs->num_tkf > 0) {
+        unsigned i;
         aacs->hd_dvd = 1;
-        memcpy(aacs->disc_id, aacs->tkf[0]->disc_id, 20);
+        aacs->current_tkf = 0;
+        aacs->pack_cpi_valid = 0;
+        /* Prefer Standard Content (empty playlist name) as the default VTKF. */
+        for (i = 0; i < aacs->num_tkf; i++) {
+            if (!aacs->tkf[i]->playlist[0]) {
+                aacs->current_tkf = i;
+                break;
+            }
+        }
+        memcpy(aacs->disc_id, aacs->tkf[aacs->current_tkf]->disc_id, 20);
         BD_DEBUG(DBG_AACS, "HD DVD AACS initialized (%u title key file(s))\n", aacs->num_tkf);
         return AACS_SUCCESS;
     }
@@ -1632,6 +1646,102 @@ const uint8_t *aacs_get_disc_id(AACS *aacs)
 int aacs_get_hd_dvd(AACS *aacs)
 {
     return aacs && aacs->hd_dvd;
+}
+
+int aacs_select_hd_dvd_playlist(AACS *aacs, const char *playlist)
+{
+    unsigned i;
+
+    if (!aacs || !aacs->hd_dvd || !aacs->num_tkf) {
+        return 0;
+    }
+
+    if (!playlist || !playlist[0]) {
+        for (i = 0; i < aacs->num_tkf; i++) {
+            if (!aacs->tkf[i]->playlist[0]) {
+                aacs->current_tkf = i;
+                aacs->pack_cpi_valid = 0;
+                return 1;
+            }
+        }
+        aacs->current_tkf = 0;
+        aacs->pack_cpi_valid = 0;
+        return 1;
+    }
+
+    for (i = 0; i < aacs->num_tkf; i++) {
+        if (!strcmp(aacs->tkf[i]->playlist, playlist)) {
+            aacs->current_tkf = i;
+            aacs->pack_cpi_valid = 0;
+            BD_DEBUG(DBG_AACS, "Selected HD DVD title keys for %s\n", playlist);
+            return 1;
+        }
+    }
+
+    BD_DEBUG(DBG_AACS | DBG_CRIT, "No HD DVD title key file for playlist %s\n", playlist);
+    return 0;
+}
+
+int aacs_decrypt_pack(AACS *aacs, uint8_t *buf, const uint8_t *cpi)
+{
+    aacs_pack_kind kind;
+    uint8_t nav_cpi[16];
+    const uint8_t *use_cpi;
+    const AACS_TKF *tk;
+    int slot;
+    int cpi_found = 0;
+
+    if (!aacs || !buf || !aacs->hd_dvd || !aacs->num_tkf) {
+        return 0;
+    }
+
+    if (aacs->current_tkf >= aacs->num_tkf) {
+        return 0;
+    }
+
+    kind = pack_classify(buf, AACS_PACK_LEN, nav_cpi, &cpi_found);
+
+    if (kind == AACS_PACK_NAV) {
+        /* Record CPI from navigation packs when present; content stays clear. */
+        if (cpi_found) {
+            memcpy(aacs->pack_cpi, nav_cpi, 16);
+            aacs->pack_cpi_valid = 1;
+        }
+        return 1;
+    }
+
+    if (kind == AACS_PACK_CLEAR) {
+        return 1;
+    }
+
+    /* scrambled or highlight */
+    use_cpi = cpi ? cpi : (aacs->pack_cpi_valid ? aacs->pack_cpi : NULL);
+    if (!use_cpi) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "HD DVD pack decrypt: no CPI\n");
+        return 0;
+    }
+
+    slot = pack_cpi_title_slot(use_cpi);
+    if (slot == 0) {
+        /* CPI says unencrypted */
+        return 1;
+    }
+    if (slot < 0) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "HD DVD pack decrypt: segment/sequence key not supported\n");
+        return 0;
+    }
+    if (slot > AACS_TKF_SLOTS) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "HD DVD pack decrypt: invalid title key slot %d\n", slot);
+        return 0;
+    }
+
+    tk = aacs->tkf[aacs->current_tkf];
+    if (!tk->present[slot]) {
+        BD_DEBUG(DBG_AACS | DBG_CRIT, "HD DVD pack decrypt: empty title key slot %d\n", slot);
+        return 0;
+    }
+
+    return pack_decrypt(buf, tk->key[slot], use_cpi);
 }
 
 const uint8_t *aacs_get_content_cert_id(AACS *aacs)

@@ -212,6 +212,22 @@ crypto_error_t crypto_aesg3(const uint8_t *D, uint8_t *lsubk, uint8_t* rsubk, ui
     return err1 ? err1 : err2 ? err2 : err3;
 }
 
+crypto_error_t crypto_aes_g(const uint8_t *key, const uint8_t *data, uint8_t *dst)
+{
+    gcry_error_t err;
+    unsigned a;
+
+    err = crypto_aes128d(key, data, dst);
+    if (err)
+        return err;
+
+    for (a = 0; a < 16; a++) {
+        dst[a] ^= data[a];
+    }
+
+    return 0;
+}
+
 /*
  * AES CMAC
  */
